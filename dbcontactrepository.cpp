@@ -1,26 +1,21 @@
-#include "dbcontactrepository.h"
+#include "DbContactRepository.h"
 #include <QDebug>
 #include <QVariant>
 
 DbContactRepository::DbContactRepository() : m_nextId(1) {}
 
 DbContactRepository::~DbContactRepository() {
-    if (m_db.isOpen()) {
-        m_db.close();
-    }
-    // Удаляем соединение из пула Qt
     QString connName = m_db.connectionName();
+    m_db.close();
     QSqlDatabase::removeDatabase(connName);
 }
 
-// Подключение к БД и создание таблиц
 bool DbContactRepository::initialize(const std::string& driver,
                                      const std::string& database,
                                      const std::string& host,
                                      int port,
                                      const std::string& username,
                                      const std::string& password) {
-    // Создаём уникальное имя соединения
     m_db = QSqlDatabase::addDatabase(QString::fromStdString(driver), "phonebook_connection");
 
     if (!host.empty()) {
@@ -46,25 +41,46 @@ bool DbContactRepository::initialize(const std::string& driver,
     return true;
 }
 
-// Создание таблиц contacts и phones
 void DbContactRepository::createTables() {
     QSqlQuery query(m_db);
 
-    query.exec("CREATE TABLE IF NOT EXISTS contacts ("
-               "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-               "last_name TEXT NOT NULL, "
-               "first_name TEXT NOT NULL, "
-               "middle_name TEXT, "
-               "address TEXT, "
-               "birth_date TEXT, "
-               "email TEXT NOT NULL)");
+    // Проверяем, какой драйвер используется
+    bool isPostgres = m_db.driverName().contains("QPSQL", Qt::CaseInsensitive);
 
-    query.exec("CREATE TABLE IF NOT EXISTS phones ("
-               "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-               "contact_id INTEGER NOT NULL, "
-               "type TEXT NOT NULL, "
-               "number TEXT NOT NULL, "
-               "FOREIGN KEY(contact_id) REFERENCES contacts(id) ON DELETE CASCADE)");
+    if (isPostgres) {
+        // Синтаксис PostgreSQL
+        query.exec("CREATE TABLE IF NOT EXISTS contacts ("
+                   "id SERIAL PRIMARY KEY, "
+                   "last_name TEXT NOT NULL, "
+                   "first_name TEXT NOT NULL, "
+                   "middle_name TEXT, "
+                   "address TEXT, "
+                   "birth_date TEXT, "
+                   "email TEXT NOT NULL)");
+
+        query.exec("CREATE TABLE IF NOT EXISTS phones ("
+                   "id SERIAL PRIMARY KEY, "
+                   "contact_id INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE, "
+                   "type TEXT NOT NULL, "
+                   "number TEXT NOT NULL)");
+    } else {
+        // Синтаксис SQLite
+        query.exec("CREATE TABLE IF NOT EXISTS contacts ("
+                   "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "last_name TEXT NOT NULL, "
+                   "first_name TEXT NOT NULL, "
+                   "middle_name TEXT, "
+                   "address TEXT, "
+                   "birth_date TEXT, "
+                   "email TEXT NOT NULL)");
+
+        query.exec("CREATE TABLE IF NOT EXISTS phones ("
+                   "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                   "contact_id INTEGER NOT NULL, "
+                   "type TEXT NOT NULL, "
+                   "number TEXT NOT NULL, "
+                   "FOREIGN KEY(contact_id) REFERENCES contacts(id) ON DELETE CASCADE)");
+    }
 
     // Узнаём следующий свободный ID
     if (query.exec("SELECT MAX(id) FROM contacts") && query.next()) {
@@ -75,14 +91,12 @@ void DbContactRepository::createTables() {
     }
 }
 
-// Преобразуем строку типа телефона в PhoneType
 static PhoneType stringToPhoneTypeDb(const QString& s) {
     if (s == "Home") return PhoneType::Home;
     if (s == "Office") return PhoneType::Office;
     return PhoneType::Work;
 }
 
-// Преобразуем запись запроса в объект Contact
 Contact DbContactRepository::queryToContact(QSqlQuery& query) {
     Contact c;
     c.id = query.value("id").toInt();
@@ -93,26 +107,31 @@ Contact DbContactRepository::queryToContact(QSqlQuery& query) {
     c.birthDate = query.value("birth_date").toString().toStdString();
     c.email = query.value("email").toString().toStdString();
 
-    // Загружаем телефоны этого контакта
     QSqlQuery phoneQuery(m_db);
     phoneQuery.prepare("SELECT type, number FROM phones WHERE contact_id = :id");
     phoneQuery.bindValue(":id", c.id);
-    phoneQuery.exec();
 
-    while (phoneQuery.next()) {
-        PhoneType type = stringToPhoneTypeDb(phoneQuery.value("type").toString());
-        std::string number = phoneQuery.value("number").toString().toStdString();
-        c.phones.emplace_back(type, number);
+    if (!phoneQuery.exec()) {
+        qCritical() << "Ошибка загрузки телефонов:" << phoneQuery.lastError().text();
+    } else {
+        while (phoneQuery.next()) {
+            PhoneType type = stringToPhoneTypeDb(phoneQuery.value("type").toString());
+            std::string number = phoneQuery.value("number").toString().toStdString();
+            c.phones.emplace_back(type, number);
+        }
     }
 
     return c;
 }
 
-// Получить все контакты
 std::vector<Contact> DbContactRepository::getAll() {
     std::vector<Contact> result;
     QSqlQuery query(m_db);
-    query.exec("SELECT * FROM contacts ORDER BY id");
+
+    if (!query.exec("SELECT * FROM contacts ORDER BY id")) {
+        qCritical() << "Ошибка getAll:" << query.lastError().text();
+        return result;
+    }
 
     while (query.next()) {
         result.push_back(queryToContact(query));
@@ -120,7 +139,6 @@ std::vector<Contact> DbContactRepository::getAll() {
     return result;
 }
 
-// Добавить контакт (в две таблицы: contacts и phones)
 void DbContactRepository::add(const Contact& contact) {
     QSqlQuery query(m_db);
     query.prepare("INSERT INTO contacts (last_name, first_name, middle_name, "
@@ -135,10 +153,30 @@ void DbContactRepository::add(const Contact& contact) {
 
     if (!query.exec()) {
         qCritical() << "Ошибка добавления контакта:" << query.lastError().text();
+        qCritical() << "SQL:" << query.lastQuery();
         return;
     }
 
-    int contactId = query.lastInsertId().toInt();
+    // Получаем ID вставленной записи
+    int contactId = -1;
+    bool isPostgres = m_db.driverName().contains("QPSQL", Qt::CaseInsensitive);
+
+    if (isPostgres) {
+        // PostgreSQL: используем RETURNING id
+        QSqlQuery idQuery(m_db);
+        idQuery.prepare("SELECT currval('contacts_id_seq')");
+        if (idQuery.exec() && idQuery.next()) {
+            contactId = idQuery.value(0).toInt();
+        }
+    } else {
+        // SQLite: используем lastInsertId
+        contactId = query.lastInsertId().toInt();
+    }
+
+    if (contactId < 0) {
+        qCritical() << "Не удалось получить ID контакта";
+        return;
+    }
 
     // Добавляем телефоны
     QSqlQuery phoneQuery(m_db);
@@ -149,7 +187,10 @@ void DbContactRepository::add(const Contact& contact) {
         phoneQuery.bindValue(":cid", contactId);
         phoneQuery.bindValue(":type", QString::fromStdString(phoneTypeToString(phone.type)));
         phoneQuery.bindValue(":num", QString::fromStdString(phone.number));
-        phoneQuery.exec();
+
+        if (!phoneQuery.exec()) {
+            qCritical() << "Ошибка добавления телефона:" << phoneQuery.lastError().text();
+        }
     }
 
     if (contactId >= m_nextId) {
@@ -157,15 +198,16 @@ void DbContactRepository::add(const Contact& contact) {
     }
 }
 
-// Удалить контакт (телефоны удалятся автоматически через ON DELETE CASCADE)
 void DbContactRepository::remove(int id) {
     QSqlQuery query(m_db);
     query.prepare("DELETE FROM contacts WHERE id = :id");
     query.bindValue(":id", id);
-    query.exec();
+
+    if (!query.exec()) {
+        qCritical() << "Ошибка удаления:" << query.lastError().text();
+    }
 }
 
-// Обновить контакт: удаляем старые телефоны и вставляем новые
 void DbContactRepository::update(const Contact& contact) {
     QSqlQuery query(m_db);
     query.prepare("UPDATE contacts SET last_name=:ln, first_name=:fn, "
@@ -178,7 +220,11 @@ void DbContactRepository::update(const Contact& contact) {
     query.bindValue(":bd", QString::fromStdString(contact.birthDate));
     query.bindValue(":email", QString::fromStdString(contact.email));
     query.bindValue(":id", contact.id);
-    query.exec();
+
+    if (!query.exec()) {
+        qCritical() << "Ошибка обновления контакта:" << query.lastError().text();
+        return;
+    }
 
     // Удаляем старые телефоны
     QSqlQuery delPhone(m_db);
