@@ -2,15 +2,19 @@
 #define PHONE_H
 
 #include <string>
+#include <QMetaType>  // ← ВАЖНО: должен быть ДО Q_DECLARE_METATYPE
 
-// Тип телефона
+// Перечисление типов телефонов
 enum class PhoneType {
     Work,    // Рабочий
     Home,    // Домашний
     Office   // Служебный
 };
 
-// Преобразуем тип в строку (для файла)
+// Регистрируем enum в мета-системе Qt, чтобы его можно было хранить в QVariant
+Q_DECLARE_METATYPE(PhoneType)
+
+// Преобразует PhoneType в строку
 inline std::string phoneTypeToString(PhoneType t) {
     switch (t) {
         case PhoneType::Work:   return "Work";
@@ -20,13 +24,14 @@ inline std::string phoneTypeToString(PhoneType t) {
     return "Work";
 }
 
-// Преобразуем строку в тип
+// Преобразует строку в PhoneType
 inline PhoneType stringToPhoneType(const std::string& s) {
     if (s == "Home")   return PhoneType::Home;
     if (s == "Office") return PhoneType::Office;
     return PhoneType::Work;
 }
 
+// Класс, хранящий один номер телефона и его тип
 class Phone {
 public:
     PhoneType type;
