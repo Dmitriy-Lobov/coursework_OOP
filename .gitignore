@@ -1,32 +1,23 @@
-# Prerequisites
-*.d
+# Папки сборки
+build-*/
+build/
+Debug/
+Release/
 
-# Compiled Object files
-*.slo
-*.lo
+# Файлы Qt Creator
+*.user
+*.user.*
+
+# Скомпилированные файлы
+*.exe
 *.o
 *.obj
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Compiled Dynamic libraries
-*.so
-*.dylib
 *.dll
+*.so
 
-# Fortran module files
-*.mod
-*.smod
+# Файлы базы данных (не загружаем!)
+*.db
+*.sqlite
 
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
-*.exe
-*.out
-*.app
+# Тестовые данные
+*.csv
